@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # KYT Platform — Otomatik Kurulum Sihirbazı
-# Kullanım: bash setup/setup.sh [--version v1.2.3] [--skip-login]
+# Kullanım: bash setup.sh [--version v1.2.3] [--skip-login]
 
 set -euo pipefail
 IFS=$'\n\t'
@@ -63,14 +63,19 @@ _compute_fp() {
 
 # ── Repo kökü ─────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -f "$SCRIPT_DIR/README.md" ]]; then
+  ROOT_DIR="$SCRIPT_DIR"
+else
+  ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
 cd "$ROOT_DIR"
 
 # ── Sabitler ──────────────────────────────────────────────────────────────────
 REGISTRY="registry.gitlab.com/lenatech1/kyt"
 COMPOSE_FILE="docker-compose.prod.yml"
+MAKEFILE_FILE="Makefile"
 ENV_FILE=".env.prod"
-TOTAL_STEPS=6
+TOTAL_STEPS=7
 VERSION="latest"
 SKIP_LOGIN=false
 REGISTRY_TOKEN="gldt-GsFhhWcQz8-NHmWuQmzF"
@@ -90,7 +95,7 @@ while [[ $# -gt 0 ]]; do
     --token)      REGISTRY_TOKEN="$2"; shift 2 ;;
     --token-user) REGISTRY_USER="$2"; shift 2 ;;
     --help|-h)
-      echo "Kullanım: bash setup/setup.sh [seçenekler]"
+      echo "Kullanım: bash setup.sh [seçenekler]"
       echo ""
       echo "  --version v1.2.3        Kurulacak image versiyonu (varsayılan: son git tag)"
       echo "  --skip-login            Registry login adımını atla (token zaten aktifse)"
@@ -209,9 +214,345 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ADIM 4 — .env.prod yapılandırması
+# ADIM 4 — docker-compose.prod.yml ve Makefile oluştur
 # ═══════════════════════════════════════════════════════════════════════════════
-header 4 "Ortam yapılandırması (.env.prod)"
+header 4 "Yapılandırma dosyaları oluşturuluyor"
+
+cat > "$COMPOSE_FILE" <<'COMPOSE_EOF'
+# KYT Platform — Prod Kurulum
+# Bu dosya setup.sh tarafından otomatik oluşturulmuştur.
+name: kyt-prod
+
+networks:
+  kyt-network:
+    driver: bridge
+
+volumes:
+  pep_pg_data:
+  pep_pg_wal:
+  pep_redis_data:
+  dec_pg_data:
+  sar_pg_data:
+
+services:
+  pep-pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${PEP_PG_USER}
+      POSTGRES_PASSWORD: ${PEP_PG_PASSWORD}
+      POSTGRES_DB: ${PEP_PG_DB}
+    volumes:
+      - pep_pg_data:/var/lib/postgresql/data
+      - pep_pg_wal:/backup/wal
+    networks: [kyt-network]
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U ${PEP_PG_USER} -d ${PEP_PG_DB} -c 'SELECT 1' > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  pep-redis:
+    image: redis/redis-stack-server:7.4.0-v0
+    entrypoint: ["/entrypoint.sh"]
+    command: ["--save", "3600 1", "--save", "300 100", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - pep_redis_data:/data
+    networks: [kyt-network]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  dec-pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${DEC_PG_USER}
+      POSTGRES_PASSWORD: ${DEC_PG_PASSWORD}
+      POSTGRES_DB: ${DEC_PG_DB}
+    volumes:
+      - dec_pg_data:/var/lib/postgresql/data
+    networks: [kyt-network]
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U ${DEC_PG_USER} -d ${DEC_PG_DB} -c 'SELECT 1' > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  sar-pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${SAR_PG_USER}
+      POSTGRES_PASSWORD: ${SAR_PG_PASSWORD}
+      POSTGRES_DB: ${SAR_PG_DB}
+    volumes:
+      - sar_pg_data:/var/lib/postgresql/data
+    networks: [kyt-network]
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U ${SAR_PG_USER} -d ${SAR_PG_DB} -c 'SELECT 1' > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  pep-migrate:
+    image: ${REGISTRY}/pep-crawler:${PEP_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    entrypoint: ["/app/pep-migrate"]
+    environment:
+      DATABASE_URL: postgres://${PEP_PG_USER}:${PEP_PG_PASSWORD}@pep-pg:5432/${PEP_PG_DB}?sslmode=disable
+    networks: [kyt-network]
+    depends_on:
+      pep-pg:
+        condition: service_healthy
+    restart: "no"
+
+  dec-migrate:
+    image: ${REGISTRY}/kyt-decision:${DEC_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    entrypoint: ["/app/dec-migrate"]
+    environment:
+      DATABASE_URL: postgres://${DEC_PG_USER}:${DEC_PG_PASSWORD}@dec-pg:5432/${DEC_PG_DB}?sslmode=disable
+    networks: [kyt-network]
+    depends_on:
+      dec-pg:
+        condition: service_healthy
+    restart: "no"
+
+  sar-migrate:
+    image: ${REGISTRY}/kyt-sar:${SAR_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DATABASE_URL: postgres://${SAR_PG_USER}:${SAR_PG_PASSWORD}@sar-pg:5432/${SAR_PG_DB}?sslmode=disable
+    networks: [kyt-network]
+    depends_on:
+      sar-pg:
+        condition: service_healthy
+    restart: "no"
+
+  pep-api:
+    image: ${REGISTRY}/pep-crawler:${PEP_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DATABASE_URL: postgres://${PEP_PG_USER}:${PEP_PG_PASSWORD}@pep-pg:5432/${PEP_PG_DB}?sslmode=disable
+      REDIS_ADDR: pep-redis:6379
+      PORT: "8081"
+      API_KEYS: ${PEP_API_KEYS}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+    ports:
+      - "${PEP_API_PORT:-8081}:8081"
+    networks: [kyt-network]
+    depends_on:
+      pep-pg:
+        condition: service_healthy
+      pep-redis:
+        condition: service_healthy
+      pep-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  kyt-decision:
+    image: ${REGISTRY}/kyt-decision:${DEC_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DATABASE_URL: postgres://${DEC_PG_USER}:${DEC_PG_PASSWORD}@dec-pg:5432/${DEC_PG_DB}?sslmode=disable
+      PEP_API_URL: http://pep-api:8081
+      PEP_API_KEYS: ${PEP_API_KEYS}
+      DEC_API_KEYS: ${DEC_API_KEYS}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+      PORT: "8080"
+    ports:
+      - "${DEC_API_PORT:-8080}:8080"
+    networks: [kyt-network]
+    depends_on:
+      dec-pg:
+        condition: service_healthy
+      pep-api:
+        condition: service_healthy
+      dec-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  kyt-sar:
+    image: ${REGISTRY}/kyt-sar:${SAR_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DATABASE_URL: postgres://${SAR_PG_USER}:${SAR_PG_PASSWORD}@sar-pg:5432/${SAR_PG_DB}?sslmode=disable
+      DECISION_API_URL: http://kyt-decision:8080
+      SAR_API_KEY: ${SAR_API_KEY}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+      PORT: "8083"
+    ports:
+      - "${SAR_API_PORT:-8083}:8083"
+    networks: [kyt-network]
+    depends_on:
+      sar-pg:
+        condition: service_healthy
+      kyt-decision:
+        condition: service_healthy
+      sar-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  kyt-worker:
+    image: ${REGISTRY}/kyt-worker:${WORKER_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DECISION_API_URL: http://kyt-decision:8080
+      SAR_API_URL: http://kyt-sar:8083
+      DEC_API_KEYS: ${DEC_API_KEYS}
+      SAR_API_KEY: ${SAR_API_KEY}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+    networks: [kyt-network]
+    depends_on:
+      kyt-decision:
+        condition: service_healthy
+      kyt-sar:
+        condition: service_healthy
+    restart: unless-stopped
+
+  kyt-ml:
+    image: ${REGISTRY}/kyt-ml:${ML_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      PORT: "8082"
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+    ports:
+      - "${ML_API_PORT:-8082}:8082"
+    networks: [kyt-network]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8082/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  kyt-admin:
+    image: ${REGISTRY}/kyt-admin:${ADMIN_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    environment:
+      DECISION_API_URL: http://kyt-decision:8080
+      SAR_API_URL: http://kyt-sar:8083
+      PEP_API_URL: http://pep-api:8081
+      ML_API_URL: http://kyt-ml:8082
+      ADMIN_API_KEY: ${ADMIN_API_KEY}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-}
+      FINGERPRINT: ${FINGERPRINT:-}
+      PORT: "3000"
+    ports:
+      - "${ADMIN_PORT:-3000}:3000"
+    networks: [kyt-network]
+    depends_on:
+      pep-api:
+        condition: service_healthy
+      kyt-decision:
+        condition: service_healthy
+      kyt-sar:
+        condition: service_healthy
+      kyt-ml:
+        condition: service_healthy
+    restart: unless-stopped
+
+  pep-sync:
+    image: ${REGISTRY}/pep-crawler:${PEP_IMAGE_TAG:-latest}
+    platform: linux/amd64
+    entrypoint: ["/app/pep-crawler"]
+    environment:
+      DATABASE_URL: postgres://${PEP_PG_USER}:${PEP_PG_PASSWORD}@pep-pg:5432/${PEP_PG_DB}?sslmode=disable
+      REDIS_ADDR: pep-redis:6379
+    networks: [kyt-network]
+    depends_on:
+      pep-pg:
+        condition: service_healthy
+      pep-redis:
+        condition: service_healthy
+      pep-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+    profiles: ["sync"]
+COMPOSE_EOF
+
+ok "$COMPOSE_FILE oluşturuldu"
+
+write_makefile() {
+  local T=$'\t'
+  printf '%s\n' \
+    "# KYT Platform — Yönetim Makefile" \
+    "# Bu dosya setup.sh tarafından otomatik oluşturulmuştur." \
+    "" \
+    "COMPOSE = docker compose -f docker-compose.prod.yml --env-file .env.prod" \
+    "" \
+    ".PHONY: prod-up prod-down prod-sync prod-logs prod-status prod-login prod-update help" \
+    "" \
+    "prod-up: ## Tüm servisleri başlat" \
+    "${T}\$(COMPOSE) up -d" \
+    "" \
+    "prod-down: ## Tüm servisleri durdur" \
+    "${T}\$(COMPOSE) down" \
+    "" \
+    "prod-sync: ## PEP listelerini senkronize et" \
+    "${T}\$(COMPOSE) --profile sync run --rm pep-sync" \
+    "" \
+    "prod-logs: ## Tüm servis loglarını canlı izle" \
+    "${T}\$(COMPOSE) logs -f" \
+    "" \
+    "prod-status: ## Container durumlarını göster" \
+    "${T}\$(COMPOSE) ps" \
+    "" \
+    "prod-login: ## GitLab registry'ye giriş yap" \
+    "${T}@REGISTRY_TOKEN=\$\$(grep '^REGISTRY_TOKEN=' .env.prod | cut -d= -f2-); \\" \
+    "${T}REGISTRY_USER=\$\$(grep '^REGISTRY_USER=' .env.prod | cut -d= -f2-); \\" \
+    "${T}if [ -z \"\$\$REGISTRY_TOKEN\" ]; then echo '  HATA: .env.prod içinde REGISTRY_TOKEN tanımlı değil'; exit 1; fi; \\" \
+    "${T}echo \"\$\$REGISTRY_TOKEN\" | docker login registry.gitlab.com -u \"\$\$REGISTRY_USER\" --password-stdin" \
+    "" \
+    "prod-update: ## Yeni versiyona güncelle — kullanım: make prod-update VERSION=v2.0.0" \
+    "${T}@[ -n \"\$(VERSION)\" ] || (echo \"  Kullanım: make prod-update VERSION=v2.0.0\" && exit 1)" \
+    "${T}\$(MAKE) prod-login" \
+    "${T}sed -i.bak -e \"s/^PEP_IMAGE_TAG=.*/PEP_IMAGE_TAG=\$(VERSION)/\" -e \"s/^DEC_IMAGE_TAG=.*/DEC_IMAGE_TAG=\$(VERSION)/\" -e \"s/^SAR_IMAGE_TAG=.*/SAR_IMAGE_TAG=\$(VERSION)/\" -e \"s/^WORKER_IMAGE_TAG=.*/WORKER_IMAGE_TAG=\$(VERSION)/\" -e \"s/^ML_IMAGE_TAG=.*/ML_IMAGE_TAG=\$(VERSION)/\" -e \"s/^ADMIN_IMAGE_TAG=.*/ADMIN_IMAGE_TAG=\$(VERSION)/\" .env.prod && rm -f .env.prod.bak" \
+    "${T}\$(COMPOSE) pull" \
+    "${T}\$(COMPOSE) up -d" \
+    "" \
+    "help: ## Kullanılabilir komutları listele" \
+    "${T}@grep -E '^[a-zA-Z_-]+:.*?## .*\$\$' \$(MAKEFILE_LIST) | awk 'BEGIN {FS = \":.*?## \"}; {printf \"  \\033[36m%-15s\\033[0m %s\\n\", \$\$1, \$\$2}'"
+}
+
+write_makefile > "$MAKEFILE_FILE"
+ok "$MAKEFILE_FILE oluşturuldu"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ADIM 5 — .env.prod yapılandırması
+# ═══════════════════════════════════════════════════════════════════════════════
+header 5 "Ortam yapılandırması (.env.prod)"
 
 SKIP_ENV=false
 PG_VOLUME_EXISTS=false
@@ -345,9 +686,9 @@ fi
 _env() { grep "^$1=" "$ENV_FILE" 2>/dev/null | cut -d= -f2 || echo "${2:-}"; }
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ADIM 5 — Image'ları çek
+# ADIM 6 — Image'ları çek
 # ═══════════════════════════════════════════════════════════════════════════════
-header 5 "Image'lar registry'den çekiliyor (${#IMAGES[@]} servis)"
+header 6 "Image'lar registry'den çekiliyor (${#IMAGES[@]} servis)"
 
 for img in "${IMAGES[@]}"; do
   info "${REGISTRY}/${img}:${VERSION} çekiliyor..."
@@ -359,9 +700,9 @@ for img in "${IMAGES[@]}"; do
 done
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ADIM 6 — Servisleri başlat
+# ADIM 7 — Servisleri başlat
 # ═══════════════════════════════════════════════════════════════════════════════
-header 6 "Servisler başlatılıyor"
+header 7 "Servisler başlatılıyor"
 
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d \
   || die "Servisler başlatılamadı. Loglar için: docker compose -f $COMPOSE_FILE --env-file $ENV_FILE logs"
